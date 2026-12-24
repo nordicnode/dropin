@@ -63,7 +63,7 @@ fn serve(tag: &str, asset_bytes: Vec<u8>) -> (String, Arc<AtomicUsize>, PathBuf)
                 );
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(body.as_bytes());
-            } else if path == "/dl/app.AppImage" {
+            } else if path == "/dl/app.AppImage" || path == "/dl/app.AppImage-arm" {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
                     asset_bytes.len()
@@ -109,7 +109,13 @@ fn asset_download_and_version_gate() {
 
     let (release, _) = github::latest_release_from(&base, "o/r", &dir).unwrap();
     let asset = github::pick_appimage_asset(&release).unwrap();
-    assert_eq!(asset.name, "app-2.0.0-x86_64.AppImage");
+    // The picker prefers the host's architecture; the fixture has both.
+    let expected = if std::env::consts::ARCH == "aarch64" {
+        "app-2.0.0-aarch64.AppImage"
+    } else {
+        "app-2.0.0-x86_64.AppImage"
+    };
+    assert_eq!(asset.name, expected);
 
     // Download the asset.
     let dest = dir.join("app.AppImage");

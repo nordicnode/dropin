@@ -57,6 +57,12 @@ pub fn plan_for(src: &Path) -> Result<InstallPlan> {
     }
 }
 
+/// The source path as stored in the ledger: absolute, so `import` and
+/// Flatpak id recovery still find it from any working directory.
+fn ledger_source_path(src: &Path) -> PathBuf {
+    std::path::absolute(src).unwrap_or_else(|_| src.to_path_buf())
+}
+
 pub fn install(src: &Path, opts: &InstallOptions) -> Result<InstallOutcome> {
     let d = detect::detect(src)?;
     // Integrity check before anything touches the system: a companion
@@ -127,7 +133,7 @@ pub fn install(src: &Path, opts: &InstallOptions) -> Result<InstallOutcome> {
         name: outcome.name.clone(),
         format: format_label(&d, src),
         version: outcome.version.clone(),
-        source_path: src.to_path_buf(),
+        source_path: ledger_source_path(src),
         source_sha256: sha256,
         install_root: outcome.install_root.clone(),
         external: outcome.external,
@@ -1464,6 +1470,15 @@ pub fn doctor() -> Vec<(String, bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_source_path_is_absolute() {
+        let p = ledger_source_path(Path::new("dl/hello.deb"));
+        assert!(p.is_absolute(), "{}", p.display());
+        assert!(p.ends_with("dl/hello.deb"));
+        let abs = Path::new("/tmp/hello.deb");
+        assert_eq!(ledger_source_path(abs), abs);
+    }
 
     #[test]
     fn launch_prefers_desktop_entry_matching_the_app() {
