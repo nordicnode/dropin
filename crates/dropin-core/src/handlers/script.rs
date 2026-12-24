@@ -763,7 +763,10 @@ fn prune_logs(tag: &str) {
 
 /// path -> (size, mtime_nanos). Symlinks tracked by presence.
 /// Nanosecond mtime: second granularity misses same-second edits.
-type FileMap = BTreeMap<PathBuf, (u64, i128)>;
+/// Per-file fingerprint: (size, mtime in ns, inode). The inode catches an
+/// atomic replace (write temp + rename) even when the new file has the same
+/// size and the filesystem's timestamp tick hasn't advanced.
+type FileMap = BTreeMap<PathBuf, (u64, i128, u64)>;
 
 fn mtime_nanos(m: &std::fs::Metadata) -> i128 {
     m.modified()
@@ -796,10 +799,11 @@ fn snapshot_writable() -> FileMap {
             let ft = entry.file_type();
             if ft.is_file() {
                 if let Ok(m) = entry.metadata() {
-                    map.insert(p, (m.len(), mtime_nanos(&m)));
+                    use std::os::unix::fs::MetadataExt;
+                    map.insert(p, (m.len(), mtime_nanos(&m), m.ino()));
                 }
             } else if ft.is_symlink() {
-                map.insert(p, (0, 0));
+                map.insert(p, (0, 0, 0));
             }
         }
     }
@@ -1200,7 +1204,14 @@ pub fn install(src: &Path, opts: &InstallOptions) -> Result<InstallOutcome> {
             }
         );
     }
-    let (mut cmd, overlays) = sandbox_command(src, allow_net, &slug)?;
+    let (mut cmd, overlays) = match sandbox_command(src, allow_net, &slug) {
+        Ok(r) => r,
+        Err(e) => {
+            // Nothing ran: don't leave the safety snapshot behind.
+            std::fs::remove_dir_all(&backup_dir).ok();
+            return Err(e);
+        }
+    };
     // Live progress: show the latest line in place on interactive terminals.
     let interactive = !opts.quiet && io::stdin().is_terminal();
     let last_line = Arc::new(Mutex::new(String::new()));
@@ -1476,17 +1487,59 @@ mod tests {
     #[test]
     fn diff_detects_added_removed_modified() {
         let mut before = FileMap::new();
-        before.insert(PathBuf::from("/a/keep"), (10, 1));
-        before.insert(PathBuf::from("/a/gone"), (10, 1));
-        before.insert(PathBuf::from("/a/chg"), (10, 1));
+        before.insert(PathBuf::from("/a/keep"), (10, 1, 1));
+        before.insert(PathBuf::from("/a/gone"), (10, 1, 1));
+        before.insert(PathBuf::from("/a/chg"), (10, 1, 1));
         let mut after = FileMap::new();
-        after.insert(PathBuf::from("/a/keep"), (10, 1));
-        after.insert(PathBuf::from("/a/new"), (5, 2));
-        after.insert(PathBuf::from("/a/chg"), (20, 2));
+        after.insert(PathBuf::from("/a/keep"), (10, 1, 1));
+        after.insert(PathBuf::from("/a/new"), (5, 2, 2));
+        after.insert(PathBuf::from("/a/chg"), (20, 2, 3));
         let d = diff_maps(&before, &after);
         assert_eq!(d.added, vec![PathBuf::from("/a/new")]);
         assert_eq!(d.removed, vec![PathBuf::from("/a/gone")]);
         assert_eq!(d.modified, vec![PathBuf::from("/a/chg")]);
+    }
+
+    #[test]
+    fn diff_catches_same_size_atomic_replace() {
+        // Coarse filesystem clocks can give the replacement the same mtime;
+        // the new inode must still mark it modified so undo restores it.
+        let mut before = FileMap::new();
+        before.insert(PathBuf::from("/a/chg"), (8, 5, 100));
+        let mut after = FileMap::new();
+        after.insert(PathBuf::from("/a/chg"), (8, 5, 101));
+        let d = diff_maps(&before, &after);
+        assert_eq!(d.modified, vec![PathBuf::from("/a/chg")]);
+    }
+
+    #[test]
+    fn failed_sandbox_setup_leaves_no_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("nosandbox");
+        let home = d.join("home");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A bwrap that can't create a sandbox (user namespaces disabled).
+        let fake = bin.join("bwrap");
+        std::fs::write(&fake, "#!/bin/sh\necho 'no userns' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = write_script(&d, "demo-install.sh", "#!/bin/sh\necho hi\n");
+        crate::test_env::with_home_and_path(&home, &bin, || {
+            let opts = InstallOptions {
+                yes: true,
+                quiet: true,
+                ..Default::default()
+            };
+            let err = install(&script, &opts);
+            assert!(err.is_err(), "install must refuse without a sandbox");
+            let leftovers: Vec<_> = std::fs::read_dir(backup_root())
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert!(leftovers.is_empty(), "snapshot left behind: {leftovers:?}");
+        });
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
